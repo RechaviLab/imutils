@@ -41,6 +41,76 @@ def default_fiji_dir():
     return r"C:\Program Files\Fiji" if os.name == "nt" else str(Path.home() / "Fiji")
 
 
+def _extract_native_from_jar(fiji_dir):
+    """
+    3i ships its native library inside SlideBook6Reader.jar (META-INF/lib/<os>/). Normally Java
+    unpacks it to a temp folder at run time; on clusters that can fail silently (noexec /tmp, ...).
+    Unpack it once into a real folder instead: <Fiji>/lib/<os> if writable, else ~/.cache/slidebook_native.
+    Returns the folder, or None.
+    """
+    import platform
+    import zipfile
+    sub = {"nt": "windows_64"}.get(os.name) or ("osx_64" if platform.system() == "Darwin" else "linux_64")
+    jars = sorted(Path(fiji_dir).glob("jars/**/SlideBook6Reader*.jar"))
+    if not jars:
+        return None
+    candidates = [Path(fiji_dir) / "lib" / sub, Path.home() / ".cache" / "slidebook_native" / sub]
+    with zipfile.ZipFile(jars[0]) as z:
+        members = [m for m in z.namelist() if m.startswith(f"META-INF/lib/{sub}/") and not m.endswith("/")]
+        if not members:
+            return None
+        for out in candidates:
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+                for m in members:
+                    target = out / Path(m).name
+                    info = z.getinfo(m)
+                    if not target.exists() or target.stat().st_size != info.file_size:
+                        target.write_bytes(z.read(m))
+                        target.chmod(0o755)
+                return out
+            except OSError:
+                continue
+    return None
+
+
+def slidebook_native_libs(fiji_dir):
+    """3i's native SlideBook libraries (SBReadFile*, SlideBook*): unpacked from the jar if needed."""
+    import re
+    pat = re.compile(r"(sbread|slidebook).*\.(dll|so(\.\d+)*|dylib)$", re.I)
+    found = sorted(p for p in Path(fiji_dir).rglob("*") if p.is_file() and pat.search(p.name))
+    if os.name != "nt":
+        out = _extract_native_from_jar(fiji_dir)
+        if out is not None:
+            found = sorted(set(found) | {p for p in out.iterdir() if pat.search(p.name)})
+    return found
+
+
+def _preload_native_libs(libs):
+    """
+    Linux: Java only searches java.library.path for the JNI library itself, not for the libraries it
+    depends on (those need LD_LIBRARY_PATH, read only at process start). Loading them here first,
+    globally, lets the JNI library find them; any error says exactly which dependency is missing.
+    """
+    if os.name == "nt" or not libs:
+        return
+    import ctypes
+    # plain libraries before the JNI wrapper that depends on them; retry once for ordering
+    pending = sorted(libs, key=lambda p: "jni" in p.name.lower())
+    for _ in range(2):
+        failed = []
+        for p in pending:
+            try:
+                ctypes.CDLL(str(p), mode=ctypes.RTLD_GLOBAL)
+            except OSError as e:
+                failed.append((p, e))
+        pending = [p for p, _ in failed]
+        if not pending:
+            return
+    for p, e in failed:
+        print(f"WARNING: could not load {p.name}: {e}", flush=True)
+
+
 def start_fiji(fiji_dir=None, java_max_heap="16g"):
     """Start Fiji headless inside this Python process (once)."""
     global _ij
@@ -69,11 +139,13 @@ def start_fiji(fiji_dir=None, java_max_heap="16g"):
     scyjava.config.add_option(f"-Xmx{java_max_heap}")
     # 3i's native library (.dll on Windows, .so on Linux) lives in Fiji's lib folder; make sure Java finds it
     ext = "dll" if os.name == "nt" else "so"
+    sb_libs = slidebook_native_libs(fiji_dir)
     native_dirs = sorted({str(p.parent) for p in fiji_dir.glob(f"lib/**/*.{ext}")} |
+                         {str(p.parent) for p in sb_libs} |
                          {str(p) for p in (fiji_dir / "lib" / ("win64" if os.name == "nt" else "linux64"),
                                            fiji_dir / "lib") if p.exists()})
-    if native_dirs:
-        scyjava.config.add_option("-Djava.library.path=" + os.pathsep.join(native_dirs))
+    print("3i SlideBook native libraries:", [str(p) for p in sb_libs] or "NONE FOUND", flush=True)
+    _preload_native_libs(sb_libs)
     print("native library folders:", native_dirs, flush=True)
     print(f"starting Fiji from {fiji_dir} (headless) ...", flush=True)
     _ij = imagej.init(str(fiji_dir), mode="headless")
@@ -84,25 +156,50 @@ def start_fiji(fiji_dir=None, java_max_heap="16g"):
 class FijiSlideBookReader:
     """Plane-by-plane reader for .sld files using Bio-Formats + 3i's reader from a local Fiji."""
 
-    def __init__(self, path, fiji_dir=None, java_max_heap="16g"):
+    def __init__(self, path, fiji_dir=None, java_max_heap="16g", allow_builtin_reader=False):
+        """
+        @param allow_builtin_reader: False (default): use only 3i's SlideBook6Reader and fail with a clear
+            message if it is missing. True: let Bio-Formats pick any reader, which falls back to its own
+            SlidebookReader (slow, and fails on large SlideBook 6 files).
+        """
         start_fiji(fiji_dir, java_max_heap)
         from scyjava import jimport
-        ImageReader = jimport("loci.formats.ImageReader")
         MetadataTools = jimport("loci.formats.MetadataTools")
+        FormatTools = jimport("loci.formats.FormatTools")
 
         self.path = str(path)
         self._meta = MetadataTools.createOMEXMLMetadata()
-        self._r = ImageReader()
+        if allow_builtin_reader:
+            self._r = jimport("loci.formats.ImageReader")()
+        else:
+            self._r = self._slidebook6_reader()
         self._r.setMetadataStore(self._meta)
-        FormatTools = jimport("loci.formats.FormatTools")
         print(f"Bio-Formats {FormatTools.VERSION}; opening {self.path} ...", flush=True)
         import time
         t0 = time.time()
         self._r.setId(self.path)
-        print(f"opened in {time.time() - t0:.1f} s with "
-              f"{self._r.getReader().getClass().getSimpleName()}; "
+        used = self._r.getReader() if hasattr(self._r, "getReader") else self._r
+        print(f"opened in {time.time() - t0:.1f} s with {used.getClass().getSimpleName()}; "
               f"{self._r.getSeriesCount()} captures", flush=True)
         self._scene = 0
+
+    def _slidebook6_reader(self):
+        """3i's SlideBook6Reader, or a RuntimeError that says what is missing."""
+        from scyjava import jimport
+        try:
+            reader = jimport("loci.formats.in.SlideBook6Reader")()
+        except Exception as e:
+            raise RuntimeError(
+                "3i's SlideBook6Reader is not in this Fiji: the 'SlideBook' update site is not installed "
+                "(on Linux run setup_fiji_linux.sh; on Windows Help > Update > Manage update sites). "
+                f"({type(e).__name__}: {e})") from None
+        if not reader.isThisType(self.path, False):
+            System = jimport("java.lang.System")
+            raise RuntimeError(
+                "3i's SlideBook6Reader is installed but its native library did not load, so it refuses the "
+                "file. Check the WARNING lines above for a missing dependency (or run ldd on the library).\n"
+                f"  java.library.path = {System.getProperty('java.library.path')}")
+        return reader
 
     # ---- scenes (SlideBook captures) ----
     @property
