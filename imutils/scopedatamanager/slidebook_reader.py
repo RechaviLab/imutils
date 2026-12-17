@@ -86,6 +86,41 @@ def slidebook_native_libs(fiji_dir):
     return found
 
 
+# 3i's Linux libSBReadFile.so (2026 build) references the C++ type info of CTileAnnotation without
+# containing it ("undefined symbol: _ZTI15CTileAnnotation"), so it cannot be loaded as shipped.
+# The library has no CTileAnnotation objects at all (no vtable), so a stand-in type info is enough.
+_CTILE_STUB_CPP = """
+struct CTileAnnotation { virtual ~CTileAnnotation(); };
+CTileAnnotation::~CTileAnnotation() {}
+"""
+
+
+def _ctile_stub(out_dir):
+    """Build (once) and return libctile_stub.so, or None if no C++ compiler is available."""
+    import shutil
+    import subprocess
+    out_dir = Path(out_dir)
+    lib = out_dir / "libctile_stub.so"
+    if lib.exists():
+        return lib
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
+    if not cxx:
+        print("WARNING: no C++ compiler (g++) found to build the CTileAnnotation stub; "
+              "install one, e.g. conda install -c conda-forge gxx", flush=True)
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    src = out_dir / "ctile_stub.cpp"
+    src.write_text(_CTILE_STUB_CPP)
+    try:
+        subprocess.run([cxx, "-shared", "-fPIC", "-O2", "-o", str(lib), str(src)], check=True,
+                       capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        print(f"WARNING: building the CTileAnnotation stub failed: {e.stderr}", flush=True)
+        return None
+    print(f"built {lib}", flush=True)
+    return lib
+
+
 def _preload_native_libs(libs):
     """
     Linux: Java only searches java.library.path for the JNI library itself, not for the libraries it
@@ -95,6 +130,14 @@ def _preload_native_libs(libs):
     if os.name == "nt" or not libs:
         return
     import ctypes
+    for d in [libs[0].parent, Path.home() / ".cache" / "slidebook_native"]:
+        try:
+            stub = _ctile_stub(d)
+        except OSError:   # folder not writable
+            continue
+        if stub is not None:
+            ctypes.CDLL(str(stub), mode=ctypes.RTLD_GLOBAL)
+        break
     # plain libraries before the JNI wrapper that depends on them; retry once for ordering
     pending = sorted(libs, key=lambda p: "jni" in p.name.lower())
     for _ in range(2):
