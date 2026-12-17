@@ -288,6 +288,20 @@ class MicroscopeDataReader:
         self.logger.info(f"New axis order [p,t,c,z,y,x]: {org_axis_position}")
         self._dask_array = dask_array
         
+    def _ndtiff_channel(self, channel):
+        """
+        NDTiff datasets may name their channels (e.g. "c488q", like Micro-Manager writes them).
+        ndstorage fails on an int index for such datasets, so map index -> name here.
+        """
+        if isinstance(channel, int) and self._data_store is not None:
+            try:  # (get_channel_names() is empty for re-opened datasets, so use the axis values)
+                names = list(self._data_store.axes.get('channel', []))
+            except Exception:
+                names = []
+            if names and all(isinstance(n, str) for n in names) and channel < len(names):
+                return names[channel]
+        return channel
+
     def read_image(self, position: int = 0, time: int = 0, channel: int = 0, z: int = 0) -> np.array:
         """
         Reads a single y,x image from the data set. The image is selected by the position, time, channel and z values.
@@ -302,7 +316,7 @@ class MicroscopeDataReader:
             np.array: xy image
         """
         if self._is_ndtiff:
-            return self._data_store.read_image(position = position, time = time, channel=channel, z=z)
+            return self._data_store.read_image(position = position, time = time, channel=self._ndtiff_channel(channel), z=z)
         if self._is_tiffile:
             return self._dask_array[position, time, channel, z, :, :].compute()
         return None
@@ -486,7 +500,7 @@ class MicroscopeDataReader:
             dict: metadata
         """
         if self._is_ndtiff:
-            return self._data_store.read_metadata(position = position, time = time, channel=channel, z=z)
+            return self._data_store.read_metadata(position = position, time = time, channel=self._ndtiff_channel(channel), z=z)
         return None
     
     def open_in_napari(self):
