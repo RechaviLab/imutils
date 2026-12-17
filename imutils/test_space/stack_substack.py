@@ -6,3 +6,8 @@ output_filepath = '/Volumes/scratch/neurobiology/zimmer/ulises/wbfm/wbfm_2nd_une
 range = np.arange(0,50000,100)
 
 stack_subsample(input_filepath, output_filepath, range)
+
+
+
+from imutils import MicroscopeDataReader
+import matplotlib.pyplot as plt
