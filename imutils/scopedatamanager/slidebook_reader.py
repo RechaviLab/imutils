@@ -245,13 +245,23 @@ class FijiSlideBookReader:
                 "3i's SlideBook6Reader is not in this Fiji: the 'SlideBook' update site is not installed "
                 "(on Linux run setup_fiji_linux.sh; on Windows Help > Update > Manage update sites). "
                 f"({type(e).__name__}: {e})") from None
-        if not reader.isThisType(self.path, False):
+        # isThisType makes the reader load 3i's native library (once); it may still answer False for
+        # reasons other than the library, so it is only reported. What counts is the library flag and
+        # opening the file (setId) afterwards.
+        try:
+            ok = reader.isThisType(self.path, True)
+        except Exception as e:
+            ok = f"error {e}"
+        field = jimport("loci.formats.in.SlideBook6Reader").class_.getDeclaredField("libraryFound")
+        field.setAccessible(True)
+        lib_ok = bool(field.get(None))
+        print(f"SlideBook6Reader: native library loaded = {lib_ok}, isThisType = {ok}", flush=True)
+        if not lib_ok:
             System = jimport("java.lang.System")
             raise RuntimeError(
-                "3i's SlideBook6Reader is installed but its native library did not load, so it refuses the "
-                "file. Check the WARNING lines above for a missing dependency (or run ldd on the library).\n"
-                f"  java.library.path = {System.getProperty('java.library.path')}\n"
-                f"  java.io.tmpdir    = {System.getProperty('java.io.tmpdir')} (3i's library is unpacked here; "
+                "3i's SlideBook6Reader is installed but its native library (SBReadFile) did not load. "
+                "Check the WARNING lines above (or run ldd on the library).\n"
+                f"  java.io.tmpdir = {System.getProperty('java.io.tmpdir')} (the library is unpacked here; "
                 f"it must allow running programs, set SLD_JAVA_TMPDIR to change it)")
         return reader
 
