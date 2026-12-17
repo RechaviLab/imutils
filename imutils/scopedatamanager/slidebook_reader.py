@@ -123,35 +123,42 @@ def _ctile_stub(out_dir):
 
 def _preload_native_libs(libs):
     """
-    Linux: Java only searches java.library.path for the JNI library itself, not for the libraries it
-    depends on (those need LD_LIBRARY_PATH, read only at process start). Loading them here first,
-    globally, lets the JNI library find them; any error says exactly which dependency is missing.
+    Linux: make 3i's library loadable by Java. Loads the CTileAnnotation stub globally into this
+    process (Java's copy of libSBReadFile.so then finds the missing symbol there), and test-loads
+    libSBReadFile.so in a separate process, so a real loader error is printed without leaving a
+    second copy of the library in this process (two copies corrupt memory at exit).
     """
     if os.name == "nt" or not libs:
         return
     import ctypes
+    import subprocess
+    import sys
+    stub = None
     for d in [libs[0].parent, Path.home() / ".cache" / "slidebook_native"]:
         try:
             stub = _ctile_stub(d)
         except OSError:   # folder not writable
             continue
-        if stub is not None:
-            ctypes.CDLL(str(stub), mode=ctypes.RTLD_GLOBAL)
         break
-    # plain libraries before the JNI wrapper that depends on them; retry once for ordering
-    pending = sorted(libs, key=lambda p: "jni" in p.name.lower())
-    for _ in range(2):
-        failed = []
-        for p in pending:
-            try:
-                ctypes.CDLL(str(p), mode=ctypes.RTLD_GLOBAL)
-            except OSError as e:
-                failed.append((p, e))
-        pending = [p for p, _ in failed]
-        if not pending:
-            return
-    for p, e in failed:
-        print(f"WARNING: could not load {p.name}: {e}", flush=True)
+    if stub is not None:
+        ctypes.CDLL(str(stub), mode=ctypes.RTLD_GLOBAL)
+    test = ("import ctypes, sys\n"
+            "if sys.argv[1]: ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)\n"
+            "ctypes.CDLL(sys.argv[2])\n")
+    r = subprocess.run([sys.executable, "-c", test, str(stub or ""), str(libs[0])], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"WARNING: {libs[0].name} does not load: {r.stderr.strip().splitlines()[-1] if r.stderr else r.returncode}",
+              flush=True)
+
+
+def _java_tmpdir():
+    """
+    3i's reader unpacks its library into java.io.tmpdir and loads it from there. Cluster /tmp is
+    often mounted noexec, which makes that load fail silently, so use a folder in the home directory.
+    """
+    d = Path(os.environ.get("SLD_JAVA_TMPDIR") or Path.home() / ".cache" / "slidebook_native" / "tmp")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def start_fiji(fiji_dir=None, java_max_heap="16g"):
@@ -180,6 +187,8 @@ def start_fiji(fiji_dir=None, java_max_heap="16g"):
         print("using Fiji's Java:", os.environ["JAVA_HOME"], flush=True)
     scyjava.config.add_option("-Dscijava.log.level=error")  # hide Fiji's plugin-discovery chatter
     scyjava.config.add_option(f"-Xmx{java_max_heap}")
+    if os.name != "nt":
+        scyjava.config.add_option(f"-Djava.io.tmpdir={_java_tmpdir()}")
     # 3i's native library (.dll on Windows, .so on Linux) lives in Fiji's lib folder; make sure Java finds it
     ext = "dll" if os.name == "nt" else "so"
     sb_libs = slidebook_native_libs(fiji_dir)
@@ -241,7 +250,9 @@ class FijiSlideBookReader:
             raise RuntimeError(
                 "3i's SlideBook6Reader is installed but its native library did not load, so it refuses the "
                 "file. Check the WARNING lines above for a missing dependency (or run ldd on the library).\n"
-                f"  java.library.path = {System.getProperty('java.library.path')}")
+                f"  java.library.path = {System.getProperty('java.library.path')}\n"
+                f"  java.io.tmpdir    = {System.getProperty('java.io.tmpdir')} (3i's library is unpacked here; "
+                f"it must allow running programs, set SLD_JAVA_TMPDIR to change it)")
         return reader
 
     # ---- scenes (SlideBook captures) ----
